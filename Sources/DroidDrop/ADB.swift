@@ -78,6 +78,9 @@ enum ADB {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }()
 
+    private static let environment = ProcessInfo.processInfo.environment
+        .merging(["ADB_MDNS": "0", "ADB_EMU": "0"]) { current, _ in current }
+
     struct Output {
         let status: Int32
         let stdout: String
@@ -96,6 +99,7 @@ enum ADB {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = args
+                process.environment = environment
                 let out = Pipe(), err = Pipe()
                 process.standardOutput = out
                 process.standardError = err
@@ -134,6 +138,7 @@ enum ADB {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = ["start-server"]
+            process.environment = environment
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
@@ -315,7 +320,7 @@ enum ADB {
         let process = handle.process
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
-        var environment = ProcessInfo.processInfo.environment
+        var environment = Self.environment
         environment["TERM"] = "xterm"
         process.environment = environment
         let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
