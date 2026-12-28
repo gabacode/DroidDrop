@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 struct ADBError: LocalizedError {
     let message: String
@@ -37,6 +38,22 @@ struct RemoteEntry: Identifiable, Hashable {
     let modified: Date
 
     var id: String { path }
+
+    var kind: String {
+        if isDirectory { return "Folder" }
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty else { return "Document" }
+        Self.kindLock.lock()
+        defer { Self.kindLock.unlock() }
+        if let known = Self.kinds[ext] { return known }
+        let described = UTType(filenameExtension: ext).flatMap { $0.isDynamic ? nil : $0.localizedDescription }
+        let kind = described.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? "\(ext.uppercased()) file"
+        Self.kinds[ext] = kind
+        return kind
+    }
+
+    private static let kindLock = NSLock()
+    private static var kinds: [String: String] = [:]
 }
 
 struct StorageVolume: Identifiable, Hashable {
@@ -142,6 +159,9 @@ enum ADB {
     /// parent's file descriptors, which would otherwise keep `run`'s pipes open forever.
     static func startServer() async {
         guard let executable else { return }
+        let log = FileManager.default.temporaryDirectory.appendingPathComponent("DroidDrop-adb-\(UUID().uuidString).log")
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: log) }
         await withCheckedContinuation { continuation in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
@@ -149,10 +169,34 @@ enum ADB {
             process.environment = environment
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+            process.standardError = (try? FileHandle(forWritingTo: log)) ?? FileHandle.nullDevice
             process.terminationHandler = { _ in continuation.resume() }
             do { try process.run() } catch { continuation.resume() }
         }
+        if let text = try? String(contentsOf: log, encoding: .utf8), text.contains("daemon started") {
+            ownsServer = true
+        }
+    }
+
+    private(set) static var ownsServer = false
+
+    static func restartServer() async {
+        _ = try? await run(["kill-server"], timeout: 5)
+        ownsServer = false
+        await startServer()
+    }
+
+    static func stopOwnedServer() {
+        guard ownsServer, let executable else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["kill-server"]
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return }
+        process.waitUntilExit()
     }
 
     static func devices() async throws -> [Device] {
@@ -171,21 +215,35 @@ enum ADB {
         }
     }
 
-    static func pair(address: String, code: String) async throws {
+    static func pair(address: String, code: String, retrying: Bool = true) async throws {
         let output = try await run(["pair", address, code], timeout: 20)
         guard output.stdout.contains("Successfully paired") else {
             let detail = output.timedOut ? "" : output.errorText
+            if detail.contains("No route to host") {
+                if retrying {
+                    await restartServer()
+                    return try await pair(address: address, code: code, retrying: false)
+                }
+                throw ADBError(message: "macOS is blocking DroidDrop from your local network. Open System Settings → Privacy & Security → Local Network, turn on DroidDrop, then try again.")
+            }
             throw ADBError(message: "Couldn't pair with \(address). Check the pairing address and code on your phone. "
                 + "Both change each time the pairing screen is opened."
                 + (detail.isEmpty ? "" : "\n\n\(detail)"))
         }
     }
 
-    static func connect(_ address: String) async throws -> String {
+    static func connect(_ address: String, retrying: Bool = true) async throws -> String {
         let output = try await run(["connect", address], timeout: 15)
         let text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let range = text.range(of: "connected to ") else {
             let detail = output.timedOut ? "" : output.errorText
+            if detail.contains("No route to host") {
+                if retrying {
+                    await restartServer()
+                    return try await connect(address, retrying: false)
+                }
+                throw ADBError(message: "macOS is blocking DroidDrop from your local network. Open System Settings → Privacy & Security → Local Network, turn on DroidDrop, then try again.")
+            }
             throw ADBError(message: "Couldn't reach \(address). Check the address, and that your phone and Mac are on the same Wi-Fi."
                 + (detail.isEmpty ? "" : "\n\n\(detail)"))
         }

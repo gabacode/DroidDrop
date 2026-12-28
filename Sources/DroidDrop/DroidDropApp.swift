@@ -17,6 +17,9 @@ struct DroidDropApp: App {
                 Button("Connect Wirelessly…") { model.isShowingWirelessConnect = true }
                     .keyboardShortcut("k")
                     .disabled(!model.adbAvailable)
+                Button("Quick Look") { model.togglePreview() }
+                    .keyboardShortcut("y")
+                    .disabled(!model.canPreview && model.previewURL == nil)
             }
         }
     }
@@ -24,4 +27,8 @@ struct DroidDropApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ADB.stopOwnedServer()
+    }
 }

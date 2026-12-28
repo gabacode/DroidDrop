@@ -1,3 +1,5 @@
+import Quartz
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -305,6 +307,7 @@ struct FileBrowser: View {
     @State private var renaming: RemoteEntry?
     @State private var renameText = ""
     @State private var pendingDelete: [RemoteEntry] = []
+    @State private var keyMonitor: Any?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -322,8 +325,23 @@ struct FileBrowser: View {
             }
         }
         .overlay(alignment: .bottom) {
-            NoticeToast(notice: $model.notice)
-                .padding(.bottom, model.transfer == nil ? 16 : 80)
+            VStack(spacing: 8) {
+                if let load = model.previewLoad {
+                    PreviewLoadToast(load: load) { model.cancelPreview() }
+                }
+                NoticeToast(notice: $model.notice)
+            }
+            .padding(.bottom, model.transfer == nil ? 16 : 80)
+        }
+        .quickLookPreview($model.previewURL, in: model.previewURLs)
+        .onAppear {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                handleKey(event) ? nil : event
+            }
+        }
+        .onDisappear {
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            keyMonitor = nil
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
         .navigationTitle(model.folderName)
@@ -349,8 +367,34 @@ struct FileBrowser: View {
         }
     }
 
+    private func handleKey(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if modifiers == .command, event.keyCode == 51 {
+            guard event.window?.firstResponder is NSTableView, !model.selectedEntries.isEmpty else { return false }
+            pendingDelete = model.selectedEntries
+            return true
+        }
+        guard modifiers.subtracting(.shift).isEmpty else { return false }
+        if event.window is QLPreviewPanel {
+            guard model.previewURL != nil, event.keyCode == 125 || event.keyCode == 126 else { return false }
+            model.stepPreview(by: event.keyCode == 125 ? 1 : -1)
+            return true
+        }
+        guard event.window?.firstResponder is NSTableView else { return false }
+        switch event.keyCode {
+        case 49 where model.canPreview || model.previewLoad != nil:
+            model.togglePreview()
+            return true
+        case 53 where model.previewLoad != nil:
+            model.cancelPreview()
+            return true
+        default:
+            return false
+        }
+    }
+
     private var table: some View {
-        Table(model.sortedEntries, selection: $model.selection, sortOrder: $model.sortOrder) {
+        Table(of: RemoteEntry.self, selection: $model.selection, sortOrder: $model.sortOrder) {
             TableColumn("Name", value: \.name, comparator: .localizedStandard) { entry in
                 Label {
                     Text(entry.name)
@@ -366,11 +410,29 @@ struct FileBrowser: View {
                     .monospacedDigit()
             }
             .width(min: 70, ideal: 90)
+            TableColumn("Kind", value: \.kind) { entry in
+                Text(entry.kind)
+                    .foregroundStyle(.secondary)
+            }
+            .width(min: 80, ideal: 130)
             TableColumn("Date Modified", value: \.modified) { entry in
                 Text(entry.modified.formatted(date: .abbreviated, time: .shortened))
                     .foregroundStyle(.secondary)
             }
             .width(min: 120, ideal: 170)
+        } rows: {
+            ForEach(model.sortedEntries) { entry in
+                if entry.isDirectory {
+                    TableRow(entry)
+                        .draggable(DropItem.remote(entry.path))
+                        .dropDestination(for: DropItem.self) { items in
+                            model.drop(items, into: entry.path)
+                        }
+                } else {
+                    TableRow(entry)
+                        .draggable(DropItem.remote(entry.path))
+                }
+            }
         }
         .contextMenu(forSelectionType: RemoteEntry.ID.self) { ids in
             contextMenu(for: model.entries.filter { ids.contains($0.id) })
@@ -400,6 +462,8 @@ struct FileBrowser: View {
             if items.count == 1, items[0].isDirectory {
                 Button("Open") { model.open(items[0].path) }
             }
+            Button("Quick Look") { model.preview(items) }
+                .disabled(items.allSatisfy(\.isDirectory))
             Button("Download to Mac…") { model.chooseDownloadFolder(for: items) }
                 .disabled(model.transfer != nil)
             if items.count == 1 {
@@ -530,27 +594,87 @@ struct PathBar: View {
         return result
     }
 
+    private typealias Crumb = (name: String, path: String)
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 2) {
-                ForEach(Array(crumbs.enumerated()), id: \.offset) { index, crumb in
-                    if index > 0 {
-                        Image(systemName: "chevron.right")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    Button(crumb.name) { model.open(crumb.path) }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(index == crumbs.count - 1 ? .primary : .secondary)
-                        .fontWeight(index == crumbs.count - 1 ? .medium : .regular)
+        let crumbs = crumbs
+        HStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                row(crumbs, hidden: 0)
+                if crumbs.count > 3 {
+                    row([crumbs[0]] + crumbs.suffix(2), hidden: 1)
                 }
-                if model.isLoading {
-                    ProgressView().controlSize(.small).padding(.leading, 6)
+                if crumbs.count > 1 {
+                    row(crumbs.suffix(1), hidden: 0)
                 }
+                row(crumbs.suffix(1), hidden: 0, truncates: true)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            if model.isLoading {
+                ProgressView().controlSize(.small).padding(.leading, 6)
+            }
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+    }
+
+    private func row(_ crumbs: [Crumb], hidden: Int, truncates: Bool = false) -> some View {
+        HStack(spacing: 2) {
+            ForEach(Array(crumbs.enumerated()), id: \.offset) { index, crumb in
+                if index > 0 {
+                    separator
+                    if index == hidden {
+                        Text("…").foregroundStyle(.secondary)
+                        separator
+                    }
+                }
+                CrumbButton(name: crumb.name, isCurrent: crumb.path == model.path) {
+                    model.open(crumb.path)
+                } drop: { items in
+                    model.drop(items, into: crumb.path)
+                }
+                .fixedSize(horizontal: !truncates, vertical: false)
+            }
+        }
+    }
+
+    private var separator: some View {
+        Image(systemName: "chevron.right")
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+    }
+}
+
+struct CrumbButton: View {
+    let name: String
+    let isCurrent: Bool
+    let action: () -> Void
+    let drop: ([DropItem]) -> Bool
+
+    @State private var isHovering = false
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(name)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .fontWeight(isCurrent ? .medium : .regular)
+                .foregroundStyle(isCurrent || isHovering || isDropTargeted ? .primary : .secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(.quaternary.opacity(isHovering ? 1 : 0), in: RoundedRectangle(cornerRadius: 5))
+                .background(Color.accentColor.opacity(isDropTargeted ? 0.35 : 0), in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .dropDestination(for: DropItem.self) { items, _ in
+            drop(items)
+        } isTargeted: {
+            isDropTargeted = $0
+        }
+        .help(isCurrent ? "Refresh" : "Go to \(name)")
     }
 }
 
@@ -594,6 +718,34 @@ struct TransferBar: View {
     }
 }
 
+struct PreviewLoadToast: View {
+    let load: PreviewLoad
+    let cancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Loading preview of “\(load.name)”")
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text("\(load.percent)%")
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Button(action: cancel) {
+                Image(systemName: "xmark.circle.fill")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Cancel")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 420)
+        .background(.regularMaterial, in: Capsule())
+        .shadow(radius: 4, y: 2)
+    }
+}
+
 struct DropHighlight: View {
     let folder: String
 
@@ -630,7 +782,7 @@ struct NoticeToast: View {
                 .shadow(radius: 4, y: 2)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .task(id: notice) {
-                    try? await Task.sleep(for: .seconds(3))
+                    guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
                     withAnimation { self.notice = nil }
                 }
         }

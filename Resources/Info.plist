@@ -26,7 +26,22 @@
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>local.droiddrop.entry</string>
+            <key>UTTypeDescription</key>
+            <string>DroidDrop item</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>DroidDrop connects to your Android device over Wi-Fi when you use Connect Wirelessly.</string>
 </dict>
 </plist>
