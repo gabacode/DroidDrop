@@ -12,6 +12,9 @@ struct ContentView: View {
             DetailView(model: model)
         }
         .task { await model.start() }
+        .sheet(isPresented: $model.isShowingWirelessConnect) {
+            WirelessConnectSheet(model: model)
+        }
         .alert("Something went wrong", isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } }
@@ -45,6 +48,20 @@ struct Sidebar: View {
                         DeviceRow(device: device, isSelected: device.serial == model.selectedSerial)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if device.isWireless {
+                            Button("Disconnect") { model.disconnect(device) }
+                        }
+                    }
+                }
+                if model.adbAvailable {
+                    Button {
+                        model.isShowingWirelessConnect = true
+                    } label: {
+                        Label("Connect Wirelessly…", systemImage: "wifi")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
             }
             if model.selectedDevice?.isReady == true {
@@ -106,7 +123,7 @@ struct DeviceRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "smartphone")
+            Image(systemName: device.isWireless ? "wifi" : "smartphone")
                 .font(.title3)
                 .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                 .frame(width: 22)
@@ -147,13 +164,21 @@ struct DetailView: View {
                     ContentUnavailableView {
                         Label("Allow access on your phone", systemImage: "hand.tap")
                     } description: {
-                        Text("Unlock your phone and tap **Allow** on the “Allow USB debugging?” prompt. Tick “Always allow from this computer” so you only have to do this once.\n\nNo prompt? Unplug the cable and plug it back in.")
+                        Text(device.isWireless
+                            ? "Unlock your phone and tap **Allow** on the debugging prompt. Tick “Always allow from this computer” so you only have to do this once."
+                            : "Unlock your phone and tap **Allow** on the “Allow USB debugging?” prompt. Tick “Always allow from this computer” so you only have to do this once.\n\nNo prompt? Unplug the cable and plug it back in.")
                     }
                 default:
                     ContentUnavailableView {
-                        Label("\(device.model) is offline", systemImage: "cable.connector.slash")
+                        Label("\(device.model) is offline", systemImage: device.isWireless ? "wifi.slash" : "cable.connector.slash")
                     } description: {
-                        Text("Unplug the cable and plug it back in. If that doesn't help, try another USB port or cable.")
+                        Text(device.isWireless
+                            ? "Check that Wireless debugging is still on and that your phone and Mac are on the same Wi-Fi, then connect again."
+                            : "Unplug the cable and plug it back in. If that doesn't help, try another USB port or cable.")
+                    } actions: {
+                        if device.isWireless {
+                            Button("Connect Wirelessly…") { model.isShowingWirelessConnect = true }
+                        }
                     }
                 }
             } else {
@@ -162,10 +187,110 @@ struct DetailView: View {
                 } description: {
                     Text("Plug it in with a USB cable, then turn on USB debugging:\n\n1. **Settings → About phone** → tap **Build number** 7 times\n2. **Settings → System → Developer options** → turn on **USB debugging**")
                         .multilineTextAlignment(.leading)
+                } actions: {
+                    Button("Connect Wirelessly…") { model.isShowingWirelessConnect = true }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct WirelessConnectSheet: View {
+    let model: AppModel
+
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("wirelessAddress") private var address = ""
+    @State private var pairingAddress = ""
+    @State private var pairingCode = ""
+    @State private var isConnecting = false
+    @State private var error: String?
+
+    private func clean(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func isValid(_ text: String) -> Bool {
+        !text.isEmpty && !text.hasPrefix("-") && !text.contains(where: \.isWhitespace)
+    }
+
+    private var canConnect: Bool {
+        let pairing = clean(pairingAddress), code = clean(pairingCode)
+        guard isValid(clean(address)), !isConnecting else { return false }
+        return (pairing.isEmpty && code.isEmpty) || (isValid(pairing) && isValid(code))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Form {
+                Section {
+                    TextField("Phone address", text: $address, prompt: Text("192.168.1.20:41234"))
+                } header: {
+                    Text("Connect Wirelessly")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                } footer: {
+                    Text("On your phone, open **Settings → System → Developer options → Wireless debugging** and turn it on. Enter the **IP address & Port** shown there. Your phone and Mac must be on the same Wi-Fi.")
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Section {
+                    TextField("Pairing address", text: $pairingAddress, prompt: Text("192.168.1.20:37455"))
+                    TextField("Pairing code", text: $pairingCode, prompt: Text("123456"))
+                } header: {
+                    Text("First time with this phone")
+                } footer: {
+                    Text("Tap **Pair device with pairing code** on the phone and enter the address and code it shows. Leave these empty if you've paired before.")
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
+                }
+            }
+            .formStyle(.grouped)
+            .autocorrectionDisabled()
+            .onSubmit(connect)
+
+            HStack {
+                if isConnecting {
+                    ProgressView().controlSize(.small)
+                    Text("Connecting…").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Connect", action: connect)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canConnect)
+            }
+            .padding([.horizontal, .bottom], 20)
+        }
+        .frame(width: 440)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func connect() {
+        guard canConnect else { return }
+        address = clean(address)
+        isConnecting = true
+        error = nil
+        Task {
+            do {
+                try await model.connectWirelessly(
+                    address: address,
+                    pairingAddress: clean(pairingAddress),
+                    pairingCode: clean(pairingCode)
+                )
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isConnecting = false
+        }
     }
 }
 

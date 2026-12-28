@@ -17,6 +17,7 @@ struct Device: Identifiable, Hashable {
 
     var id: String { serial }
     var isReady: Bool { state == .device }
+    var isWireless: Bool { serial.contains(":") }
 
     var statusText: String {
         switch state {
@@ -85,6 +86,7 @@ enum ADB {
         let status: Int32
         let stdout: String
         let stderr: String
+        var timedOut = false
 
         var errorText: String {
             let text = stderr.isEmpty ? stdout : stderr
@@ -92,7 +94,7 @@ enum ADB {
         }
     }
 
-    static func run(_ args: [String]) async throws -> Output {
+    static func run(_ args: [String], timeout: TimeInterval? = nil) async throws -> Output {
         guard let executable else { throw ADBError(message: "adb is not installed.") }
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -110,6 +112,11 @@ enum ADB {
                     continuation.resume(throwing: error)
                     return
                 }
+                if let timeout {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                        if process.isRunning { process.terminate() }
+                    }
+                }
                 // Drain stderr on another thread so a full pipe can't deadlock us.
                 var errData = Data()
                 let group = DispatchGroup()
@@ -124,7 +131,8 @@ enum ADB {
                 continuation.resume(returning: Output(
                     status: process.terminationStatus,
                     stdout: String(decoding: outData, as: UTF8.self),
-                    stderr: String(decoding: errData, as: UTF8.self)
+                    stderr: String(decoding: errData, as: UTF8.self),
+                    timedOut: process.terminationReason == .uncaughtSignal
                 ))
             }
         }
@@ -161,6 +169,31 @@ enum ADB {
                 model: model ?? String(fields[0])
             )
         }
+    }
+
+    static func pair(address: String, code: String) async throws {
+        let output = try await run(["pair", address, code], timeout: 20)
+        guard output.stdout.contains("Successfully paired") else {
+            let detail = output.timedOut ? "" : output.errorText
+            throw ADBError(message: "Couldn't pair with \(address). Check the pairing address and code on your phone. "
+                + "Both change each time the pairing screen is opened."
+                + (detail.isEmpty ? "" : "\n\n\(detail)"))
+        }
+    }
+
+    static func connect(_ address: String) async throws -> String {
+        let output = try await run(["connect", address], timeout: 15)
+        let text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = text.range(of: "connected to ") else {
+            let detail = output.timedOut ? "" : output.errorText
+            throw ADBError(message: "Couldn't reach \(address). Check the address, and that your phone and Mac are on the same Wi-Fi."
+                + (detail.isEmpty ? "" : "\n\n\(detail)"))
+        }
+        return String(text[range.upperBound...])
+    }
+
+    static func disconnect(_ serial: String) async {
+        _ = try? await run(["disconnect", serial])
     }
 
     /// Quotes a string for the device's `sh`.

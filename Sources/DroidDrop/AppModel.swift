@@ -64,6 +64,7 @@ final class AppModel {
     var transfer: TransferState?
     var errorMessage: String?
     var notice: String?
+    var isShowingWirelessConnect = false
 
     private var listTask: Task<Void, Never>?
     private var transferHandle: ADB.TransferHandle?
@@ -118,6 +119,24 @@ final class AppModel {
         if selectedDevice?.isReady != true {
             entries = []
             volumes = []
+        }
+    }
+
+    func connectWirelessly(address: String, pairingAddress: String, pairingCode: String) async throws {
+        if !pairingCode.isEmpty {
+            try await ADB.pair(address: pairingAddress, code: pairingCode)
+        }
+        let serial = try await ADB.connect(address)
+        await pollDevices()
+        if devices.contains(where: { $0.serial == serial }) {
+            selectedSerial = serial
+        }
+    }
+
+    func disconnect(_ device: Device) {
+        Task {
+            await ADB.disconnect(device.serial)
+            await pollDevices()
         }
     }
 

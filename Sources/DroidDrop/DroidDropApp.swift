@@ -12,6 +12,13 @@ struct DroidDropApp: App {
                 .frame(minWidth: 720, minHeight: 440)
         }
         .defaultSize(width: 900, height: 560)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Connect Wirelessly…") { model.isShowingWirelessConnect = true }
+                    .keyboardShortcut("k")
+                    .disabled(!model.adbAvailable)
+            }
+        }
     }
 }
 
